@@ -1,10 +1,63 @@
 Revision history for App-GHGen
 
-0.10
+0.15
+	[ Enhancements ]
+	- Updated to actions-setup-perl to 1.44.6
+	- Perl workflows: Windows with Perl 5.42 now uses Strawberry Perl too.
+	  The default 5.42.3 build crashes when it loads an XS module built in
+	  the job (DBI 1.656, exit code 0xC0000005), so cpanm reports "No MYMETA
+	  file is found after configure" for DBD::SQLite, DBD::CSV and others.
+	[ Bug Fixes ]
+	- The Windows "Show cpanm build log on failure" step now also prints
+	  ~\.cpanm\build.log, since the per-directory logs showed only the last
+	  distribution built.
+
+0.14	Tue Dec 15 08:32:12 PM EST 2026
+	[ Enhancements ]
+	- ghgen generate records --os and --versions as an "# Options:" comment
+	  on the line under "# Created by" in generated Perl workflows
+	- Updated to actions-setup-perl to 1.44.6
+	- Perl workflows: Windows with Perl 5.40 now uses Strawberry Perl
+	  (distribution: strawberry) instead of being excluded from the matrix,
+	  working https://github.com/shogo82148/actions-setup-perl/issues/2310
+
+0.13	Fri Nov 20 04:24:16 PM EST 2026
+	[ Enhancements ]
+	- Updated to actions-setup-perl to 1.44.5
+	- Added --os option to ghgen generate, e.g. --os=linux,macos to omit Windows
+	- Added --versions option to ghgen generate to choose the language versions tested
+	- Added parse_os_list and parse_version_list to App::GHGen::Generator;
+	  generate_workflow now takes an optional { versions => [...] }
+	- Perl workflows: new install_db_file and cpanm_verbose options
+	  (resolves two "should be configurable" TODOs)
+	- Documented the new options in the main POD and README, and added an API
+	  SPECIFICATION section to App::GHGen
+	- New tests: version consistency (t/version.t), dependency declarations
+	  (t/deps.t) and CPAN META validity (t/meta.t, author only)
+	- META now lists the provided modules
+	- POD is ASCII outside the formal specifications; code is tab-indented
+	[ Bug Fixes ]
+	- Readonly is a runtime prerequisite and is now declared as one
+	- ghgen --version reported 0.05; it now reports the App::GHGen version
+	- Removed the unused IPC::System::Simple test requirement
+	- Fix shellcheck:
+	  eval $(perl -I ~/perl5/lib/perl5 -Mlocal::lib)
+	  should read
+	  eval "$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)"
+
+0.12	Sun Oct 25 06:53:36 PM EDT 2026
+	[ Enhancements ]
+	- Updated to actions-setup-perl to 1.44.2
+	- Change the default timeout to 60 minutes
+
+0.11	Sat Sep 19 07:37:44 PM EDT 2026
+	[ Enhancements ]
+	- Updated to actions-setup-perl to 1.44.0
+
+0.10	Sat Aug 29 13:35:13 PM EDT 2026
 	[ Enhancements ]
 	- Install DB_File on Linux
 	- Latest ATG dashboard
-	- Updated to actions-setup-perl to 1.44.0
 	[ Bug Fixes ]
 	- Added --verbose to the --installdeps stage to prevent timeout on
 	  GitHub actions

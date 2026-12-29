@@ -3,8 +3,10 @@ package App::GHGen::PerlCustomizer;
 use v5.36;
 use strict;
 use warnings;
+use autodie;
 
 use Path::Tiny;
+use Readonly;
 
 use Exporter 'import';
 our @EXPORT_OK = qw(
@@ -12,7 +14,9 @@ our @EXPORT_OK = qw(
 	generate_custom_perl_workflow
 );
 
-our $VERSION = '0.10';
+our $VERSION = '0.14';
+
+Readonly my $DEFAULT_TIMEOUT_MINUTES => 60;
 
 =encoding utf-8
 
@@ -175,9 +179,21 @@ C<< max_perl_version => '5.44' >> or set C<perl_versions> explicitly:
 Operating systems for the build matrix.
 Default: C<['ubuntu-latest', 'macos-latest', 'windows-latest']>.
 
-=item C<timeout> (integer, default C<30>)
+=item C<timeout> (integer, default C<60>)
 
 Value written to C<timeout-minutes> on every matrix job.
+
+=item C<install_db_file> (boolean, default C<1>)
+
+When true, Linux jobs run C<apt install libdb-dev libperl-dev> before the
+CPAN install, because many CPAN modules need C<DB_File>.  Set it to C<0> for
+projects that do not, to save the apt round trip.
+
+=item C<cpanm_verbose> (boolean, default C<1>)
+
+When true, C<cpanm> runs with C<--verbose>.  The extra output stops GitHub
+Actions cancelling a job for "no activity" while many prerequisites build.
+Set it to C<0> for a quieter log on small dependency sets.
 
 =item C<enable_linter> (boolean, default C<1>)
 
@@ -240,15 +256,15 @@ B<Generated step order:>
 
 =item 5. Install project dependencies
 
-=item 6. B<Lint and syntax check> — all matrix cells (when C<enable_linter> is true); the unused-variable check via C<PERL5OPT=-Mwarnings::unused> is embedded at the end of this step when C<enable_linter_unused> is true
+=item 6. B<Lint and syntax check> - all matrix cells (when C<enable_linter> is true); the unused-variable check via C<PERL5OPT=-Mwarnings::unused> is embedded at the end of this step when C<enable_linter_unused> is true
 
 =item 7. Run tests
 
-=item 8. Run Perl::Critic — latest Perl + Ubuntu only (when C<enable_critic> is true)
+=item 8. Run Perl::Critic - latest Perl + Ubuntu only (when C<enable_critic> is true)
 
-=item 9. B<Check imports with perlimports> — latest Perl + Ubuntu only (when C<enable_perlimports> is true)
+=item 9. B<Check imports with perlimports> - latest Perl + Ubuntu only (when C<enable_perlimports> is true)
 
-=item 10. Test coverage — latest Perl + Ubuntu only (when C<enable_coverage> is true)
+=item 10. Test coverage - latest Perl + Ubuntu only (when C<enable_coverage> is true)
 
 =item 11. Show cpanm build log on failure
 
@@ -267,7 +283,9 @@ B<Generated step order:>
                 min_perl_version     => { type => 'scalar',  default  => '5.36' },
                 max_perl_version     => { type => 'scalar',  default  => '5.42' },
                 os                   => { type => 'arrayref', optional => 1 },
-                timeout              => { type => 'scalar',  default  => 30 },
+                timeout              => { type => 'scalar',  default  => $DEFAULT_TIMEOUT_MINUTES },
+                install_db_file      => { type => 'scalar',  default  => 1 },
+                cpanm_verbose        => { type => 'scalar',  default  => 1 },
                 enable_linter        => { type => 'scalar',  default  => 1 },
                 enable_linter_unused => { type => 'scalar',  default  => 1 },
                 enable_critic        => { type => 'scalar',  default  => 1 },
@@ -288,6 +306,8 @@ B<Generated step order:>
     versions ≔ opts.perl_versions ?? range(min, max)
     latest   ≔ versions[|versions|−1]
 
+    yaml contains "Install DB_File" step             ↔  opts.install_db_file = 1
+    yaml contains "cpanm ... --verbose"              ↔  opts.cpanm_verbose = 1
     yaml contains "Lint and syntax check" step       ↔  opts.enable_linter = 1
     yaml contains "PERL5OPT=-Mwarnings::unused"      ↔  opts.enable_linter_unused = 1
     yaml contains "Run Perl::Critic"                 ↔  opts.enable_critic = 1
@@ -302,7 +322,9 @@ B<Generated step order:>
 sub generate_custom_perl_workflow($opts = {}) {
 	my $min_version = $opts->{min_perl_version} // '5.36';
 	my $max_version = $opts->{max_perl_version} // '5.42';
-	my $timeout = $opts->{timeout} // 30;
+	my $timeout = $opts->{timeout} // $DEFAULT_TIMEOUT_MINUTES;
+	my $install_db_file = $opts->{install_db_file} // 1;
+	my $cpanm_verbose = $opts->{cpanm_verbose} // 1;
 	my @os = @{$opts->{os} // ['ubuntu-latest', 'macos-latest', 'windows-latest']};
 	my $enable_linter = $opts->{enable_linter} // 1;
 	my $enable_linter_unused = $opts->{enable_linter_unused} // 1;
@@ -322,7 +344,7 @@ sub generate_custom_perl_workflow($opts = {}) {
 	$yaml .= '# Created by ' . __PACKAGE__ . "\n";
 
 	$yaml .= "name: Perl CI\n\n";
-	$yaml .= "'on':\n";
+	$yaml .= "\"on\":\n";
 	$yaml .= "  push:\n";
 	$yaml .= "    branches:\n";
 	$yaml .= "      - main\n";
@@ -352,18 +374,7 @@ sub generate_custom_perl_workflow($opts = {}) {
 	}
 	$yaml .= "        perl:\n";
 	for my $version (@perl_versions) {
-		$yaml .= "          - '$version'\n";
-	}
-	# shogo82148/build-perl perl-5.40.4-thr-win32-x64.zip ships a perl.exe and a
-	# libperl540.a from two different builds.  Any XS module compiled against that
-	# libperl540.a (key 0x12c00080) mismatches the running perl.exe (needs
-	# 0x12d00080).  Even Win32::Process (a core Windows XS module bundled in the
-	# zip) fails to load, so no XS-using test can pass on this combination.
-	# Exclude until the upstream distribution is fixed.
-	if ((grep { $_ eq '5.40' } @perl_versions) && (grep { $_ eq 'windows-latest' } @os)) {
-		$yaml .= "        exclude:\n";
-		$yaml .= "          - os: windows-latest\n";
-		$yaml .= "            perl: '5.40'\n";
+		$yaml .= "          - \"$version\"\n";
 	}
 	$yaml .= "    name: Perl \${{ matrix.perl }} on \${{ matrix.os }}\n";
 	$yaml .= "    env:\n";
@@ -375,9 +386,28 @@ sub generate_custom_perl_workflow($opts = {}) {
 
 	$yaml .= "      - name: Setup Perl\n";
 	$yaml .= "        id: setup-perl\n";
-	$yaml .= "        uses: shogo82148/actions-setup-perl\@v1.44.0\n";
+	$yaml .= "        uses: shogo82148/actions-setup-perl\@v1.44.6\n";
 	$yaml .= "        with:\n";
-	$yaml .= "          perl-version: \${{ matrix.perl }}\n\n";
+	$yaml .= "          perl-version: \${{ matrix.perl }}\n";
+	# shogo82148/build-perl perl-5.40.4-thr-win32-x64.zip ships a perl.exe and a
+	# libperl540.a from two different builds.  Any XS module compiled against that
+	# libperl540.a (key 0x12c00080) mismatches the running perl.exe (needs
+	# 0x12d00080), so no XS-using test can pass on the default distribution.
+	# Strawberry Perl is a separate build, so use it for that combination.
+	# The shogo82148 5.42.3 Windows build is also broken: an XS module built in
+	# the job (DBI 1.656) crashes on load with an access violation (exit code
+	# 0xC0000005), so every Makefile.PL that requires DBI dies silently and cpanm
+	# reports "No MYMETA file is found after configure".
+	if ((grep { $_ eq 'windows-latest' } @os) && (my @bad = grep { $_ eq '5.40' || $_ eq '5.42' } @perl_versions)) {
+		my $cond = join(' || ', map { "matrix.perl == '$_'" } @bad);
+		$cond = "($cond)" if @bad > 1;
+		$yaml .= "          # The default Windows " . join(' and ', @bad) . " builds cannot load XS modules (\"loadable\n";
+		$yaml .= "          # library and perl binaries are mismatched\", or a crash on load), so use\n";
+		$yaml .= "          # Strawberry Perl there.\n";
+		$yaml .= "          # https://github.com/shogo82148/actions-setup-perl/issues/2310\n";
+		$yaml .= "          distribution: \${{ (runner.os == 'Windows' && $cond) && 'strawberry' || 'default' }}\n";
+	}
+	$yaml .= "\n";
 
 	# Hash the actual Perl binary files so the cache key changes whenever the
 	# binary changes, even across silent Strawberry Perl re-releases that keep the
@@ -423,21 +453,25 @@ VERSION_STEP
 	$yaml .= "        if: runner.os == 'Windows'\n";
 	$yaml .= "        run: cpanm --notest App::cpanminus local::lib\n\n";
 
-	# TODO: should be configurable
-	$yaml .= "      - name: Install DB_File, needed for a lot of CPAN modules\n";
-	$yaml .= "        if: runner.os == 'Linux'\n";
-	$yaml .= "        run: |\n";
-	$yaml .= "           sudo apt update\n";
-	$yaml .= "           sudo apt install libdb-dev libperl-dev\n";
+	# Many CPAN modules need DB_File, but projects that do not can opt out
+	if ($install_db_file) {
+		$yaml .= "      - name: Install DB_File, needed for a lot of CPAN modules\n";
+		$yaml .= "        if: runner.os == 'Linux'\n";
+		$yaml .= "        run: |\n";
+		$yaml .= "           sudo apt update\n";
+		$yaml .= "           sudo apt install libdb-dev libperl-dev\n";
+	}
 
 	$yaml .= "      - name: Install dependencies\n";
 	$yaml .= "        if: runner.os != 'Windows'\n";
 	$yaml .= "        shell: bash\n";
 	$yaml .= "        run: |\n";
-	$yaml .= "          eval \$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\n";
-	# Add the --verbose to stop the no activity timeout in GitHub actions whene there are a lot of prequisites
-	# TODO: should be configurable
-	$yaml .= "          cpanm --notest --installdeps --verbose .\n\n";
+	$yaml .= "          eval \"\$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\"\n";
+	# --verbose stops GitHub Actions cancelling the job for "no activity"
+	# when there are a lot of prerequisites; the command is shared by the
+	# Unix and Windows install steps
+	my $cpanm_install = 'cpanm --notest --installdeps' . ($cpanm_verbose ? ' --verbose' : '') . ' .';
+	$yaml .= "          $cpanm_install\n\n";
 
 	$yaml .= "      - name: Install dependencies (Windows)\n";
 	$yaml .= "        if: runner.os == 'Windows'\n";
@@ -446,7 +480,7 @@ VERSION_STEP
 	$yaml .= "          \@echo off\n";
 	$yaml .= "          set \"PATH=%USERPROFILE%\\perl5\\bin;%PATH%\"\n";
 	$yaml .= "          set \"PERL5LIB=%USERPROFILE%\\perl5\\lib\\perl5\"\n";
-	$yaml .= "          cpanm --notest --installdeps --verbose .\n\n";
+	$yaml .= "          $cpanm_install\n\n";
 
 	# The shogo82148 Perl distributions bundle pre-compiled XS modules (e.g.
 	# YAML::XS) in the Perl zip.  cpanm sees them as "already installed" and
@@ -504,7 +538,7 @@ UNUSED_CODE
 	$yaml .= "        if: runner.os != 'Windows'\n";
 	$yaml .= "        shell: bash\n";
 	$yaml .= "        run: |\n";
-	$yaml .= "          eval \$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\n";
+	$yaml .= "          eval \"\$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\"\n";
 	$yaml .= "          prove -lr t/\n\n";
 
 	$yaml .= "      - name: Run tests (Windows)\n";
@@ -522,7 +556,7 @@ UNUSED_CODE
 		$yaml .= "        if: matrix.perl == '$latest' && matrix.os == 'ubuntu-latest'\n";
 		$yaml .= "        continue-on-error: true\n";
 		$yaml .= "        run: |\n";
-		$yaml .= "          eval \$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\n";
+		$yaml .= "          eval \"\$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\"\n";
 		$yaml .= "          cpanm --notest Perl::Critic\n";
 		$yaml .= "          perlcritic --severity 3 lib/ || true\n";
 		$yaml .= "        shell: bash\n\n";
@@ -534,9 +568,9 @@ UNUSED_CODE
 		$yaml .= "        if: matrix.perl == '$latest' && matrix.os == 'ubuntu-latest'\n";
 		$yaml .= "        continue-on-error: true\n";
 		$yaml .= "        run: |\n";
-		$yaml .= "          eval \$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\n";
+		$yaml .= "          eval \"\$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\"\n";
 		$yaml .= "          cpanm --notest App::perlimports\n";
-		$yaml .= "          find lib -name '*.pm' | xargs perlimports --lint\n";
+		$yaml .= "          find lib -name '*.pm' -print0 | xargs -0 perlimports --lint\n";
 		$yaml .= "        shell: bash\n\n";
 	}
 
@@ -545,7 +579,7 @@ UNUSED_CODE
 		$yaml .= "      - name: Test coverage\n";
 		$yaml .= "        if: matrix.perl == '$latest' && matrix.os == 'ubuntu-latest'\n";
 		$yaml .= "        run: |\n";
-		$yaml .= "          eval \$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\n";
+		$yaml .= "          eval \"\$(perl -I ~/perl5/lib/perl5 -Mlocal::lib)\"\n";
 		$yaml .= "          cpanm --notest Devel::Cover\n";
 		$yaml .= "          cover -delete\n";
 		$yaml .= "          HARNESS_PERL_SWITCHES=-MDevel::Cover prove -lr t/\n";
@@ -558,7 +592,13 @@ UNUSED_CODE
       - name: Show cpanm build log on failure (Windows)
         if: runner.os == 'Windows' && failure()
         shell: pwsh
-        run: Get-Content "$env:USERPROFILE\.cpanm\work\*\build.log" -Tail 100
+        run: |
+          # "Get-Content work\*\build.log -Tail" only showed the last
+          # distribution built, hiding why an earlier "Configure failed"
+          # (no MYMETA) happened.  Show the cpanm log as well.
+          $ErrorActionPreference = 'Continue'
+          Get-Content "$env:USERPROFILE\.cpanm\build.log" -Tail 400
+          Get-Content "$env:USERPROFILE\.cpanm\work\*\build.log" -Tail 100
 
       - name: Show cpanm build log on failure (non-Windows)
         if: runner.os != 'Windows' && failure()
@@ -598,28 +638,32 @@ sub _normalize_version($version) {
 
 =head1 LIMITATIONS
 
-=head2 Windows + Perl 5.40 excluded from the generated matrix
+=head2 Windows + Perl 5.40 and 5.42 use Strawberry Perl
 
 The shogo82148 C<perl-5.40.4-thr-win32-x64.zip> distribution ships a
 C<perl.exe> and a C<libperl540.a> from two different builds.  Any XS module
 compiled against that C<libperl540.a> receives handshake key
-C<0x12c00080>, but C<perl.exe> needs C<0x12d00080>.  Even
-C<Win32::Process> — a core Windows XS module bundled in the zip and loaded
-transitively by C<IPC::System::Simple> — fails to load with this mismatch,
-so no XS-using test can pass on this combination.
+C<0x12c00080>, but C<perl.exe> needs C<0x12d00080>, so XS modules fail to load
+with "loadable library and perl binaries are mismatched".  Recompiling them
+does not help: the compilation itself links against the broken
+C<libperl540.a>.
 
-Recompiling XS modules (e.g. via C<cpanm --reinstall YAML::XS>) does not
-help: the compilation itself links against the broken C<libperl540.a> and
-inherits the wrong key.
+The shogo82148 Perl 5.42.3 Windows build fails differently: an XS module built
+in the job, such as DBI 1.656, crashes when loaded (exit code C<0xC0000005>),
+so every C<Makefile.PL> that requires DBI dies silently and cpanm reports
+C<No MYMETA file is found after configure>.
 
-The generated workflow therefore includes a C<matrix.exclude> entry for
-C<{os: windows-latest, perl: '5.40'}>.  This entry is only emitted when
-both C<windows-latest> and C<5.40> are present in the matrix, so workflows
-that restrict their OS or Perl lists are unaffected.
+The generated workflow therefore sets C<distribution: strawberry> in the
+C<Setup Perl> step for C<{os: windows-latest, perl: '5.40'}> and
+C<{os: windows-latest, perl: '5.42'}> only, and the default distribution
+everywhere else.  The setting is only emitted when C<windows-latest> and at
+least one of those versions are present in the matrix, so workflows that
+restrict their OS or Perl lists are unaffected.  (Earlier releases excluded
+that combination from the matrix instead.)
 
-Remove the exclusion once the upstream shogo82148/build-perl distribution
-is fixed and the C<perl.exe> and C<libperl540.a> in the 5.40.x zip are
-built from the same source tree.
+Remove the setting once the upstream distribution is fixed and the
+C<perl.exe> and C<libperl540.a> in the 5.40.x zip are built from the same
+source tree.
 
 See L<https://github.com/shogo82148/actions-setup-perl/issues/2310> for further information.
 

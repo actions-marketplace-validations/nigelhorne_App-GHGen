@@ -16,7 +16,6 @@ Makefile.PL
 MANIFEST			This list of files
 MANIFEST.SKIP
 README.md
-scripts/generate_index.pl
 t/30-basics.t
 t/detector.t
 t/eof.t
@@ -31,6 +30,14 @@ t/path.t
 t/pod-cm.t
 t/pod-coverage.t
 t/pod-synopsis.t
+t/locales.t
+t/options.t
+t/customizer_options.t
+t/version.t
+t/deps.t
+t/meta.t
 t/pull_6.t
+t/os_option.t
 t/timeout.t
+t/versions_option.t
 t/unit.t
